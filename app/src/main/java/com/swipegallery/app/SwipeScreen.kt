@@ -101,7 +101,7 @@ private fun FolderList(vm: AppViewModel) {
                 IconButton(onClick = { vm.refreshAll() }) { Icon(Icons.Default.Refresh, "Обновить") }
             }
             Text(
-                "← оставить  ·  удалить →  ·  ↑ в избранное\nУдержи папку, чтобы начать её заново.",
+                "← оставить  ·  удалить →  ·  ↑ избранное  ·  ↓ поделиться\nУдержи папку, чтобы начать её заново.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -197,6 +197,9 @@ private fun BucketRow(b: BucketInfo, onClick: () -> Unit, onLongClick: () -> Uni
     }
 }
 
+/** Свайп вниз — поделиться (карточка возвращается на место). */
+private const val SHARE = -1
+
 private class SwipeState {
     var offset by mutableStateOf(Offset.Zero)
     var w = 1f
@@ -222,6 +225,7 @@ private class SwipeState {
     }
 
     fun decisionFor(o: Offset): Int? = when {
+        o.y > h * 0.18f && o.y > abs(o.x) -> SHARE
         o.y < -h * 0.18f && -o.y > abs(o.x) -> Decision.FAVORITE
         o.x > w * 0.28f -> Decision.DELETE
         o.x < -w * 0.28f -> Decision.KEEP
@@ -235,6 +239,7 @@ private fun DeckScreen(vm: AppViewModel, sel: BucketSel) {
     val deck = vm.deck
     val top = deck.firstOrNull()
     val state = remember(top?.id) { SwipeState() }
+    val ctx = LocalContext.current
 
     fun act(d: Int) {
         val item = top ?: return
@@ -278,7 +283,7 @@ private fun DeckScreen(vm: AppViewModel, sel: BucketSel) {
                         )
                     }
                 }
-                key(top.id) { SwipeCard(top, state) { d -> vm.swipe(top, d) } }
+                key(top.id) { SwipeCard(top, state, onShare = { shareMedia(ctx, listOf(top)) }) { d -> vm.swipe(top, d) } }
             }
         }
 
@@ -290,6 +295,7 @@ private fun DeckScreen(vm: AppViewModel, sel: BucketSel) {
             ) {
                 RoundButton("✓", KeepGreen, 68) { act(Decision.KEEP) }
                 RoundButton("❤", FavPink, 56) { act(Decision.FAVORITE) }
+                RoundButton("↗", ShareBlue, 56) { top?.let { shareMedia(ctx, listOf(it)) } }
                 RoundButton("🗑", DeleteRed, 68) { act(Decision.DELETE) }
             }
         }
@@ -308,7 +314,7 @@ private fun RoundButton(label: String, color: Color, sizeDp: Int, onClick: () ->
 }
 
 @Composable
-private fun SwipeCard(item: MediaItem, state: SwipeState, onDecided: (Int) -> Unit) {
+private fun SwipeCard(item: MediaItem, state: SwipeState, onShare: () -> Unit, onDecided: (Int) -> Unit) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
     var playing by remember { mutableStateOf(false) }
@@ -326,6 +332,10 @@ private fun SwipeCard(item: MediaItem, state: SwipeState, onDecided: (Int) -> Un
         })
         StampLabel("УДАЛИТЬ", DeleteRed, Modifier.align(Alignment.TopStart).padding(28.dp).graphicsLayer {
             alpha = (state.offset.x / (state.w * 0.28f)).coerceIn(0f, 1f); rotationZ = -14f
+        })
+        StampLabel("ПОДЕЛИТЬСЯ", ShareBlue, Modifier.align(Alignment.BottomCenter).padding(bottom = 90.dp).graphicsLayer {
+            val down = (state.offset.y / (state.h * 0.18f)).coerceIn(0f, 1f)
+            alpha = if (state.offset.y > abs(state.offset.x)) down else 0f
         })
         Text("❤", fontSize = 120.sp, color = FavPink, modifier = Modifier.align(Alignment.Center).graphicsLayer {
             val up = (-state.offset.y / (state.h * 0.18f)).coerceIn(0f, 1f)
@@ -348,7 +358,11 @@ private fun SwipeCard(item: MediaItem, state: SwipeState, onDecided: (Int) -> Un
                             val projected = state.offset + Offset(v.x, v.y) * 0.12f
                             val d = state.decisionFor(projected)
                             scope.launch {
-                                if (d != null) { if (state.fling(d)) onDecided(d) } else state.reset()
+                                when (d) {
+                                    null -> state.reset()
+                                    SHARE -> { state.reset(); onShare() }
+                                    else -> if (state.fling(d)) onDecided(d)
+                                }
                             }
                         },
                         onDragCancel = { scope.launch { state.reset() } },

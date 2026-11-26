@@ -1,5 +1,9 @@
 package com.swipegallery.app
 
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
 import android.widget.VideoView
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -14,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -29,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -41,6 +47,32 @@ import coil.compose.AsyncImage
 val KeepGreen = Color(0xFF2ECC71)
 val DeleteRed = Color(0xFFFF4D4D)
 val FavPink = Color(0xFFFF4D9A)
+val ShareBlue = Color(0xFF4DA3FF)
+
+/** Стандартное меню «Поделиться» Android (Telegram, WhatsApp, Instagram…). */
+fun shareMedia(ctx: Context, items: List<MediaItem>) {
+    if (items.isEmpty()) return
+    val type = when {
+        items.all { it.isVideo } -> "video/*"
+        items.none { it.isVideo } -> "image/*"
+        else -> "*/*"
+    }
+    val intent = if (items.size == 1) {
+        Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, items[0].uri)
+    } else {
+        Intent(Intent.ACTION_SEND_MULTIPLE)
+            .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(items.map { it.uri }))
+    }.apply {
+        setType(type)
+        clipData = ClipData.newRawUri(null, items[0].uri).also { c -> items.drop(1).forEach { c.addItem(ClipData.Item(it.uri)) } }
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    try {
+        ctx.startActivity(Intent.createChooser(intent, "Поделиться").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    } catch (e: Exception) {
+        Toast.makeText(ctx, "Не получилось открыть «Поделиться»", Toast.LENGTH_SHORT).show()
+    }
+}
 
 /** Квадратная миниатюра. */
 @Composable
@@ -138,6 +170,10 @@ fun PreviewDialog(item: MediaItem, onDismiss: () -> Unit) {
                     detectTapGestures(onTap = { if (item.isVideo) playing = !playing else onDismiss() })
                 },
             )
+            val ctx = LocalContext.current
+            IconButton(onClick = { shareMedia(ctx, listOf(item)) }, modifier = Modifier.align(Alignment.TopStart).padding(16.dp)) {
+                Icon(Icons.Default.Share, "Поделиться", tint = Color.White)
+            }
             IconButton(onClick = onDismiss, modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)) {
                 Icon(Icons.Default.Close, "Закрыть", tint = Color.White)
             }
