@@ -35,6 +35,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -47,6 +48,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -78,6 +81,8 @@ import kotlin.math.abs
 fun SwipeTab(vm: AppViewModel) {
     val sel = vm.currentBucket
     BackHandler(enabled = sel != null) { vm.closeBucket() }
+    // ушли на другую вкладку — применяем очередь одним запросом
+    DisposableEffect(Unit) { onDispose { vm.commitPending() } }
     if (sel == null) FolderList(vm) else DeckScreen(vm, sel)
 }
 
@@ -108,6 +113,7 @@ private fun FolderList(vm: AppViewModel) {
                 }
             }
         }
+        if (vm.pendingDelete > 0) item { PendingBanner(vm) }
         if (!vm.canManage && Build.VERSION.SDK_INT >= 31) item { ManageMediaBanner() }
         if (vm.loading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
         items(buckets, key = { it.sel.id ?: Long.MIN_VALUE }) { b ->
@@ -130,15 +136,39 @@ fun ManageMediaBanner() {
     val ctx = LocalContext.current
     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
         Column(Modifier.padding(16.dp)) {
-            Text("Удаление без лишних вопросов", style = MaterialTheme.typography.titleSmall)
+            Text("Удаление совсем без вопросов", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(4.dp))
             Text(
-                "Сейчас Android будет спрашивать подтверждение на каждый свайп. Разреши приложению «Управление медиафайлами» — и всё будет срабатывать сразу.",
+                "Сейчас удаления копятся, и Android спрашивает один раз на всю пачку — при выходе из папки. Если разрешить «Управление медиафайлами», не будет спрашивать вообще.",
                 style = MaterialTheme.typography.bodySmall,
             )
             TextButton(onClick = { openManageMedia(ctx) }) { Text("Разрешить") }
         }
     }
+}
+
+@Composable
+private fun PendingBanner(vm: AppViewModel) {
+    Card(colors = CardDefaults.cardColors(containerColor = DeleteRed.copy(alpha = 0.18f))) {
+        Row(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "В очереди на удаление: ${vm.pendingDelete} (${formatSize(vm.pendingDeleteBytes)})",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+            )
+            DeleteNowButton(vm)
+        }
+    }
+}
+
+@Composable
+private fun DeleteNowButton(vm: AppViewModel, label: String = "Удалить ${vm.pendingDelete}") {
+    Button(
+        onClick = { vm.commitPending() },
+        enabled = !vm.committing,
+        colors = ButtonDefaults.buttonColors(containerColor = DeleteRed, contentColor = Color.White),
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+    ) { Text(label) }
 }
 
 @Composable
@@ -217,12 +247,14 @@ private fun DeckScreen(vm: AppViewModel, sel: BucketSel) {
             Column(Modifier.weight(1f)) {
                 Text(sel.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
-                    "Осталось ${deck.size}" + if (vm.statDeleted > 0) "  ·  удалено ${vm.statDeleted} (${formatSize(vm.statFreed)})" else "",
+                    "Осталось ${deck.size}" + if (vm.pendingDelete > 0) "  ·  в очереди ${formatSize(vm.pendingDeleteBytes)}" else "",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            TextButton(onClick = { vm.undo() }, enabled = vm.canUndo) { Text("↶ Отменить") }
+            TextButton(onClick = { vm.undo() }, enabled = vm.canUndo) { Text("↶") }
+            if (vm.pendingDelete > 0 && !vm.canManage) DeleteNowButton(vm, "🗑 ${vm.pendingDelete}")
+            Spacer(Modifier.width(8.dp))
         }
 
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -348,6 +380,8 @@ private fun StampLabel(text: String, color: Color, modifier: Modifier) {
 
 @Composable
 private fun DoneView(vm: AppViewModel) {
+    // папка закончилась — сразу применяем очередь (один запрос)
+    LaunchedEffect(Unit) { vm.commitPending() }
     Column(
         Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.Center,
@@ -362,6 +396,10 @@ private fun DoneView(vm: AppViewModel) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.height(20.dp))
+        if (vm.pendingDelete > 0) {
+            DeleteNowButton(vm, "Удалить ${vm.pendingDelete} (${formatSize(vm.pendingDeleteBytes)})")
+            Spacer(Modifier.height(8.dp))
+        }
         Button(onClick = { vm.closeBucket() }) { Text("К папкам") }
         if (vm.canUndo) TextButton(onClick = { vm.undo() }) { Text("↶ Отменить последнее") }
     }

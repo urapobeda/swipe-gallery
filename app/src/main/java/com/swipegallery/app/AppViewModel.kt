@@ -53,6 +53,12 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     var statFav by mutableIntStateOf(0); private set
     var statFreed by mutableLongStateOf(0L); private set
 
+    // ---- очередь: свайпнуто, но ещё не применено
+    var pendingDelete by mutableIntStateOf(0); private set
+    var pendingDeleteBytes by mutableLongStateOf(0L); private set
+    var pendingFav by mutableIntStateOf(0); private set
+    var committing by mutableStateOf(false); private set
+
     // ---- копии
     var includeSimilar by mutableStateOf(true)
     var dupScanning by mutableStateOf(false); private set
@@ -87,11 +93,86 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
             }
             loading = false
             decisionsVersion++
+            updatePending()
             if (currentBucket != null && deck.isEmpty()) rebuildDeck()
         }
     }
 
-    private fun isAlive(m: MediaItem) = decisions[m.id] != Decision.DELETE
+    private fun isAlive(m: MediaItem): Boolean {
+        val d = decisions[m.id]
+        return d != Decision.DELETE && d != Decision.PENDING_DELETE
+    }
+
+    private fun persist(id: Long, d: Int) {
+        viewModelScope.launch(Dispatchers.IO) { store.setDecisions(listOf(id), d) }
+    }
+
+    private fun updatePending() {
+        val byId = allMedia.associateBy { it.id }
+        var n = 0; var bytes = 0L; var f = 0
+        for ((id, d) in decisions) {
+            if (d == Decision.PENDING_DELETE) { n++; bytes += byId[id]?.size ?: 0 }
+            else if (d == Decision.PENDING_FAV) f++
+        }
+        pendingDelete = n; pendingDeleteBytes = bytes; pendingFav = f
+    }
+
+    /**
+     * Применяет очередь одним системным запросом на удаление (+ один на избранное).
+     * С разрешением «Управление медиафайлами» Android ничего не спрашивает.
+     */
+    fun commitPending() {
+        if (committing || !decisionsLoaded) return
+        committing = true
+        viewModelScope.launch {
+            try {
+                while (true) {
+                    val byId = allMedia.associateBy { it.id }
+                    val favIds = decisions.filterValues { it == Decision.PENDING_FAV }.keys.toList()
+                    val delIds = decisions.filterValues { it == Decision.PENDING_DELETE }.keys.toList()
+                    if (favIds.isEmpty() && delIds.isEmpty()) break
+                    // файлы, которых уже нет в галерее, просто убираем из очереди
+                    val gone = (favIds + delIds).filter { it !in byId }
+                    if (gone.isNotEmpty()) {
+                        gone.forEach { decisions.remove(it) }
+                        withContext(Dispatchers.IO) { store.removeDecisions(gone) }
+                    }
+                    var failed = false
+
+                    val fav = favIds.mapNotNull { byId[it] }
+                    if (fav.isNotEmpty()) {
+                        val toFav = fav.filter { !it.isFavorite }
+                        val ok = toFav.isEmpty() || runCatching { repo.favorite(toFav, true) }.getOrDefault(false)
+                        // даже если отказались — фото всё равно «оставлено»
+                        val d = if (ok) Decision.FAVORITE else Decision.KEEP
+                        fav.forEach { decisions[it.id] = d }
+                        withContext(Dispatchers.IO) { store.setDecisions(fav.map { it.id }, d) }
+                        if (!ok) { say("Избранное не добавлено"); failed = true }
+                    }
+
+                    val del = delIds.mapNotNull { byId[it] }
+                    if (del.isNotEmpty()) {
+                        val ok = runCatching { repo.trash(del, true) }.getOrDefault(false)
+                        if (ok) {
+                            del.forEach { decisions[it.id] = Decision.DELETE }
+                            withContext(Dispatchers.IO) { store.setDecisions(del.map { it.id }, Decision.DELETE) }
+                            if (!canManage) say("Удалено ${del.size} (${formatSize(del.sumOf { it.size })}). Можно вернуть в «Удалённых»")
+                        } else {
+                            say("Не удалено — фото остались в очереди")
+                            failed = true
+                        }
+                    }
+                    updatePending()
+                    // без разрешения не спрашиваем повторно подряд
+                    if (failed || !canManage) break
+                }
+            } finally {
+                committing = false
+                updatePending()
+                decisionsVersion++
+            }
+        }
+    }
 
     fun bucketInfos(): List<BucketInfo> {
         val list = allMedia.filter { filter.matches(it) && isAlive(it) }
@@ -116,6 +197,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun closeBucket() {
+        commitPending()
         currentBucket = null
         deck.clear()
         decisionsVersion++
@@ -133,30 +215,24 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     fun swipe(item: MediaItem, d: Int) {
         if (!deck.remove(item)) return
-        viewModelScope.launch {
-            val ok = try {
-                when (d) {
-                    Decision.DELETE -> repo.trash(listOf(item), true)
-                    Decision.FAVORITE -> item.isFavorite || repo.favorite(listOf(item), true)
-                    else -> true
-                }
-            } catch (e: Exception) { say("Ошибка: ${e.message}"); false }
-            if (!ok) {
-                deck.add(0, item)
-                say("Отменено")
-                return@launch
-            }
-            decisions[item.id] = d
-            withContext(Dispatchers.IO) { store.setDecisions(listOf(item.id), d) }
-            history.addLast(item to d)
-            if (history.size > 100) history.removeFirst()
-            canUndo = true
-            when (d) {
-                Decision.DELETE -> { statDeleted++; statFreed += item.size }
-                Decision.FAVORITE -> statFav++
-                else -> statKept++
-            }
+        val stored = when (d) {
+            Decision.DELETE -> Decision.PENDING_DELETE
+            Decision.FAVORITE -> Decision.PENDING_FAV
+            else -> Decision.KEEP
         }
+        decisions[item.id] = stored
+        persist(item.id, stored)
+        history.addLast(item to d)
+        if (history.size > 100) history.removeFirst()
+        canUndo = true
+        when (d) {
+            Decision.DELETE -> { statDeleted++; statFreed += item.size }
+            Decision.FAVORITE -> statFav++
+            else -> statKept++
+        }
+        updatePending()
+        // с разрешением — применяем сразу и тихо; без него — копим и спрашиваем один раз
+        if (canManage) commitPending()
     }
 
     fun undo() {
@@ -164,10 +240,10 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
         canUndo = history.isNotEmpty()
         viewModelScope.launch {
             val ok = try {
-                when (d) {
+                when (decisions[item.id]) {
                     Decision.DELETE -> repo.trash(listOf(item), false)
                     Decision.FAVORITE -> item.isFavorite || repo.favorite(listOf(item), false)
-                    else -> true
+                    else -> true // ещё в очереди или «оставить» — системе ничего не отправляли
                 }
             } catch (e: Exception) { say("Ошибка: ${e.message}"); false }
             if (!ok) { history.addLast(item to d); canUndo = true; return@launch }
@@ -178,6 +254,7 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
                 Decision.FAVORITE -> statFav--
                 else -> statKept--
             }
+            updatePending()
             if (inCurrent(item)) deck.add(0, item)
         }
     }
@@ -195,7 +272,8 @@ class AppViewModel(private val app: Application) : AndroidViewModel(app) {
 
     private fun isProtected(m: MediaItem): Boolean {
         val d = decisions[m.id]
-        return d == Decision.KEEP || d == Decision.FAVORITE || m.isFavorite || m.id in dupKeep
+        return d == Decision.KEEP || d == Decision.FAVORITE || d == Decision.PENDING_FAV ||
+            m.isFavorite || m.id in dupKeep
     }
 
     fun scanDuplicates() {

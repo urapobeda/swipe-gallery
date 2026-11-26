@@ -31,6 +31,10 @@ object Decision {
     const val KEEP = 0
     const val DELETE = 1
     const val FAVORITE = 2
+
+    /** Свайпнуто, но ещё не отправлено в корзину / избранное (ждёт пакетного подтверждения). */
+    const val PENDING_DELETE = 3
+    const val PENDING_FAV = 4
 }
 
 enum class MediaFilter(val label: String) {
